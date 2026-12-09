@@ -1,0 +1,17 @@
+{
+  "apiEndpoint": "https://api.deepseek.com/chat/completions",
+  "apiKey": "",
+  "model": "deepseek-flash",
+  "reasoningEffort": "high",
+  "answerMaxTokens": 4096,
+  "disableThinking": false,
+  "timeoutMs": 30000,
+  "homeUrl": "https://www.yuketang.cn/web?old=1",
+  "pollMs": 3000,
+  "homeRefreshSec": 10,
+  "headless": true,
+  "userDataDir": "./user-data",
+  "logFile": "./run.log",
+  "loginTimeoutSec": 300,
+  "qrServerPort": 8080
+}

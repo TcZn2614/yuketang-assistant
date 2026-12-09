@@ -1,0 +1,13 @@
+{
+  "name": "yuketang-headless-linux",
+  "version": "1.0.0",
+  "description": "雨课堂无头浏览器自动上课与答题 - Linux 手机版",
+  "main": "index.js",
+  "scripts": {
+    "login": "node login.js",
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "playwright": "^1.49.0"
+  }
+}
