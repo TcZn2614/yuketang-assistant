@@ -37,7 +37,7 @@
 | `node_modules/`       | 含平台相关的原生模块；在 Linux 端 `npm install` 重装                     |
 | `user-data/`          | Chrome 用 Windows DPAPI 加密 cookie，搬过去解不开；必须在 Linux 端重新登录生成 |
 | `auth-state.json`     | 同上，登录后自动生成                                                |
-| `run.log` / `run.pid` | 运行产物，无需搬迁                                                 |
+| `log/` / `run.pid` | 运行产物（每次启动一个日志文件），无需搬迁                         |
 | `qrcode.png`          | 登录时自动生成                                                   |
 | `*.bat`               | Windows 专用，已用 `start.sh` / `stop.sh` 替代                   |
 
@@ -138,15 +138,17 @@ HEADLESS=0 npm run login
 ## 四、启动与停止
 
 ```bash
-# 后台启动（隐藏窗口，写日志到 run.log）
+# 后台启动（每次启动在 ./log/ 下新建一个日志文件）
 ./start.sh
 
-# 查看实时日志
-tail -f run.log
+# 查看实时日志（日志文件为 时间-序号.log，如 20261209-185012-1.log）
+tail -f "$(ls -t log/*.log | head -1)"
 
 # 停止
 ./stop.sh
 ```
+
+**日志规则**：每次启动都在 `./log/` 下新建独立文件，文件名格式 `YYYYMMDD-HHmmss-序号.log`（如 `20261209-185012-1.log`）。同一秒内多次启动序号递增，不会覆盖旧日志。Windows 的 `start-hidden.bat` 同样生效。手动 `npm start` 也会自动建新文件。启动脚本会把本次日志文件名打印到控制台。
 
 前台调试模式：
 
@@ -184,7 +186,7 @@ npm start        # Ctrl+C 停止
 | 登录脚本提示"未检测到登录"                                    | 检查 `qrcode.png` 是否清晰；二维码过期会自动刷新，耐心等下一张                                                                    |
 | 登录后 `npm start` 报未登录                              | 确认 `user-data` 目录是在 Linux 端生成的（不能从 Windows 搬）                                                             |
 | 程序跑一会儿就没了                                         | Android 杀后台，见"手机端保活"                                                                                      |
-| 日志开头有 `\ufeff`                                    | 这是 BOM，Linux 版已修复不写 BOM；旧日志忽略即可                                                                           |
+| 日志开头有 `\ufeff`                                    | 这是 Windows 下写的 BOM（记事本兼容）；Linux 不写。旧日志忽略即可                                                          |
 
 ### 依赖缺失修复（`libnspr4.so` 等）
 

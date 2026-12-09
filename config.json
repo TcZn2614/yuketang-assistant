@@ -11,7 +11,7 @@
   "homeRefreshSec": 10,
   "headless": true,
   "userDataDir": "./user-data",
-  "logFile": "./run.log",
+  "logDir": "./log",
   "loginTimeoutSec": 300,
   "qrServerPort": 8080
 }

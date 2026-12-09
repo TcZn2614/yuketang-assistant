@@ -11,14 +11,36 @@ const path = require('path');
 const DIR = __dirname;
 const config = JSON.parse(fs.readFileSync(path.join(DIR, 'config.json'), 'utf8'));
 const userDataDir = path.resolve(DIR, config.userDataDir || './user-data');
-const logFile = path.resolve(DIR, config.logFile || './run.log');
 
-// Windows 下新日志写 UTF-8 BOM，保证记事本不乱码；Linux 不写（避免 cat 开头出现 BOM）
+/* ============ 日志：每次启动新建文件，统一放 ./log/时间-序号.log ============
+   文件名格式：YYYYMMDD-HHmmss-序号.log
+   例如 20261209-185012-1.log；序号在同一秒内多次启动时递增。 */
+const logDir = path.resolve(DIR, config.logDir || './log');
+function createLogFile() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  const stamp = d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' +
+    p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+  const prefix = stamp + '-';
+  let seq = 1;
+  try {
+    if (!fs.existsSync(logDir)) fs.mkdirSync(logDir, { recursive: true });
+    const re = new RegExp('^' + prefix + '(\\d+)\\.log$');
+    fs.readdirSync(logDir).forEach((name) => {
+      const m = name.match(re);
+      if (m) seq = Math.max(seq, Number(m[1]) + 1);
+    });
+  } catch (e) {}
+  return path.join(logDir, prefix + seq + '.log');
+}
+const logFile = process.env.YT_LOG_FILE ? path.resolve(process.env.YT_LOG_FILE) : createLogFile();
+// Windows 下写 UTF-8 BOM，保证记事本不乱码；Linux 不写
 try {
-  if (process.platform === 'win32' && !fs.existsSync(logFile)) {
-    fs.writeFileSync(logFile, '\uFEFF', 'utf8');
-  }
+  fs.mkdirSync(path.dirname(logFile), { recursive: true });
+  fs.writeFileSync(logFile, process.platform === 'win32' ? '\uFEFF' : '', 'utf8');
 } catch (e) {}
+// 启动时打印当前日志文件名（shell 重定向到同一文件时会看到）
+console.log('[日志] 本次日志文件: ' + logFile);
 
 const state = {
   answered: new Set(),   // 已提交的习题 URL
@@ -73,6 +95,7 @@ async function scanFrames(page) {
         const submit = q('.submit-btn');
         const papers = q('a.timeline__paper');
         const bars = q('.jump_lesson__bar');
+        const blanks = q('textarea.blank__input, .blanks__wrap textarea, .blank__item textarea');
 
         // 下课提示：<div class="timeline__msg f14"><div class="timeline__msg-content">下课啦！</div></div>
         // 只认「下课」，排除「上课啦」「课间休息」等其它时间线消息
@@ -100,7 +123,7 @@ async function scanFrames(page) {
           href: location.href,
           title: document.title || '',
           isMain: mainFlag,
-          counts: { options: opts.length, submit: submit.length, papers: papers.length, bars: bars.length },
+          counts: { options: opts.length, submit: submit.length, papers: papers.length, bars: bars.length, blanks: blanks.length },
           downClass,
           downText,
           loggedOut
@@ -119,6 +142,13 @@ async function extractQuiz(quizFrame) {
   return quizFrame.evaluate(() => {
     const abs = (u) => { try { return new URL(u, location.href).href; } catch (e) { return u; } };
     const opts = Array.from(document.querySelectorAll('.options-item'));
+    const blankEls = Array.from(document.querySelectorAll('textarea.blank__input, .blanks__wrap textarea, .blank__item textarea'));
+    const blanks = blankEls.map((t, i) => ({
+      index: t.getAttribute('data-index') !== null ? Number(t.getAttribute('data-index')) : i,
+      order: (t.closest('.blank__item') && t.closest('.blank__item').querySelector('.blank__order')
+        ? t.closest('.blank__item').querySelector('.blank__order').textContent.trim() : String(i + 1)),
+      placeholder: t.getAttribute('placeholder') || ''
+    }));
     const options = opts.map((li, i) => {
       const label = li.querySelector('.options-label');
       const key = (label && (label.getAttribute('data-option') || label.textContent.trim())) || String.fromCharCode(65 + i);
@@ -134,18 +164,28 @@ async function extractQuiz(quizFrame) {
     return {
       href: location.href,
       options,
+      blanks,
       urls: urls.slice(0, 6),
-      questionType: /MultipleChoice/.test(opts[0] && opts[0].className || '') ? 'multiple' : 'single'
+      questionType: blanks.length ? 'blank' :
+        (/MultipleChoice/.test(opts[0] && opts[0].className || '') ? 'multiple' : 'single')
     };
   });
 }
 
 /* ============ 调用 DeepSeek 视觉模型 ============ */
 async function callVision(urls, optText, questionType, page) {
-  const sys = '你是答题助手。仔细看图片里的题目并解答。回复第一句话必须是「答案是X」（X为选项字母，多选如AB），之后无需额外说明。';
-  const textPart = '图片是雨课堂课堂习题的幻灯片，请仔细读出题目和选项内容并解答。可见选项：' + optText + '。' +
-    '请从图片自行判断这是单选还是多选（注意题面上的「单选题」「多选题」标注）：单选题只给一个字母，多选题给出所有正确字母。' +
-    '回复第一句话必须是「答案是X」，例如「答案是B」或「答案是AC」。';
+  const isBlank = questionType === 'blank';
+  const sys = isBlank
+    ? '你是答题助手。仔细看图片里的填空题并解答。回复第一句话必须是「答案是：...」，按空格顺序列出每个空的答案，用 | 分隔，之后无需额外说明。'
+    : '你是答题助手。仔细看图片里的题目并解答。回复第一句话必须是「答案是X」（X为选项字母，多选如AB），之后无需额外说明。';
+  const textPart = isBlank
+    ? '图片是雨课堂课堂填空题的幻灯片，请仔细读出题目内容并逐空解答。' +
+      '页面上共有 ' + optText + ' 个填空框，请按题面上空格的先后顺序给出每个空的答案。' +
+      '回复第一句话必须是「答案是：答案1|答案2|...」，例如「答案是：12|北京」，有几个空就给几个答案，用半角竖线 | 分隔。' +
+      '不要输出解释，不要把题目原文复制进来。'
+    : '图片是雨课堂课堂习题的幻灯片，请仔细读出题目和选项内容并解答。可见选项：' + optText + '。' +
+      '请从图片自行判断这是单选还是多选（注意题面上的「单选题」「多选题」标注）：单选题只给一个字母，多选题给出所有正确字母。' +
+      '回复第一句话必须是「答案是X」，例如「答案是B」或「答案是AC」。';
   const content = [{ type: 'text', text: textPart }];
   urls.forEach((u) => content.push({ type: 'image_url', image_url: { url: u, detail: 'high' } }));
   const body = {
@@ -200,6 +240,49 @@ function parseKeys(s, strict) {
   return Array.from(new Set(m)).slice(0, 6);
 }
 
+/* ============ 解析填空答案 ============
+   模型回复格式：答案是：答案1|答案2|答案3
+   兼容几种常见写法：
+     - 答案是：12|北京
+     - 答案是: 12、北京
+     - 第1空：12  第2空：北京（按行拆分）
+*/
+function parseBlankAnswers(content, reasoning, count) {
+  const n = Math.max(1, Number(count) || 1);
+  const clean = (x) => x.replace(/^[\s"'「『（(]+|[\s"'」』）)]+$/g, '')
+    .replace(/^(?:第)?\d+\s*(?:空)?\s*[\.、:：]\s*/, '')
+    .replace(/^\*\*|\*\*$/g, '').trim();
+  const pick = (s) => {
+    if (!s) return [];
+    const txt = String(s);
+    // 优先取含"答案是"的那一行，否则取第一行
+    const line = txt.split(/[\n\r]/).find((l) => /答案/.test(l)) || txt.split(/[\n\r]/)[0] || '';
+
+    // 情况A：行内明确有"答案" → 取"答案"之后的内容，再剥掉"是/为/：/:"等前缀
+    let body = '';
+    const ansIdx = line.indexOf('答案');
+    if (ansIdx !== -1) {
+      body = line.slice(ansIdx + 2).replace(/^\s*(?:是|为)?\s*[：:]?\s*/, '');
+    } else {
+      body = line.trim();
+    }
+
+    // 按 竖线/顿号/逗号 拆；若没有分隔符，再按"第N空：X"或"N. X"拆
+    let parts = body.split(/\s*[|｜、,，]\s*/).filter((x) => x && x.trim());
+    if (parts.length <= 1) {
+      const numbered = body.match(/(?:第)?\d+\s*(?:空)?\s*[\.、:：]\s*[^\s|｜,，]+/g) || [];
+      if (numbered.length > 1) parts = numbered;
+    }
+    // 整段只有一个答案时直接返回
+    return parts.map(clean).filter((x) => x && x !== '答案' && /^[\s\d\S]+$/.test(x) && x.length <= 200).slice(0, n);
+  };
+  let ans = pick(content);
+  if (!ans.length && reasoning) ans = pick(reasoning.slice(-500));
+  // 不足的空位补空字符串，保证与 textarea 数量对齐
+  while (ans.length < n) ans.push('');
+  return ans.slice(0, n);
+}
+
 /* ============ 点击选项（touch + mouse 完整序列） ============ */
 async function clickOptions(frame, keys) {
   return frame.evaluate((answerKeys) => {
@@ -250,6 +333,33 @@ async function verifySelected(frame) {
   }));
 }
 
+/* ============ 填入填空答案（原生 setter + input 事件，Vue v-model 必需） ============ */
+async function fillBlanks(frame, answers) {
+  return frame.evaluate((vals) => {
+    const els = Array.from(document.querySelectorAll('textarea.blank__input, .blanks__wrap textarea, .blank__item textarea'));
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+    const fire = (el, type) => el.dispatchEvent(new Event(type, { bubbles: true }));
+    els.forEach((el, i) => {
+      const v = vals[i] != null ? String(vals[i]) : '';
+      setter.call(el, v);          // 绕过 Vue 的 value 劫持，直接写 DOM 原生值
+      fire(el, 'input');           // v-model 监听 input
+      fire(el, 'change');
+      fire(el, 'blur');
+    });
+    return els.map((el) => el.value);
+  }, answers);
+}
+
+/* ============ 验证填空值 ============ */
+async function verifyBlanks(frame) {
+  return frame.evaluate(() => Array.from(
+    document.querySelectorAll('textarea.blank__input, .blanks__wrap textarea, .blank__item textarea')
+  ).map((t) => ({
+    index: t.getAttribute('data-index'),
+    value: t.value || ''
+  })));
+}
+
 /* ============ 提交 ============ */
 async function submitQuiz(frame) {
   return frame.evaluate(() => {
@@ -265,6 +375,68 @@ async function submitQuiz(frame) {
     if (typeof btn.click === 'function') btn.click();
     return true;
   });
+}
+
+/* ============ 填空题答题主流程 ============ */
+async function answerBlank(quiz, page) {
+  if (state.solving) return;
+  const key = quiz.href;
+  if (state.answered.has(key)) {
+    status('本题已提交，等待下一题');
+    return;
+  }
+  state.solving = true;
+  try {
+    status('发现填空题，提取题图…');
+    const info = await extractQuiz(quiz.frame);
+    log('填空题页:', info.href, '空数:', info.blanks.length, '题图:', info.urls.length);
+    if (!info.blanks.length) {
+      status('未找到填空框，跳过');
+      return;
+    }
+    if (!info.urls.length) {
+      status('题图为空，填空题无法识别题干，跳过');
+      return;
+    }
+
+    // 调用视觉模型，optText 传空数
+    let result = null;
+    try {
+      result = await callVision(info.urls.slice(0, 3), String(info.blanks.length), 'blank', page);
+      log('填空题模型回复 finish:', result.finishReason, 'content:', result.content.slice(0, 160));
+    } catch (e) {
+      status('模型调用失败: ' + (e && e.message));
+      return;
+    }
+
+    const answers = parseBlankAnswers(result.content, result.reasoning, info.blanks.length);
+    if (!answers.some((a) => a && a.trim())) {
+      status('未解析出填空答案，跳过（回复: ' + result.content.slice(0, 80) + '）');
+      return;
+    }
+
+    // 填入（原生 setter + input 事件）
+    const filled = await fillBlanks(quiz.frame, answers);
+    await quiz.frame.waitForTimeout(400);
+    const verified = await verifyBlanks(quiz.frame);
+    log('填空填入:', JSON.stringify(filled), '验证:', JSON.stringify(verified));
+    const anyFilled = verified.some((v) => v.value && v.value.trim());
+    if (!anyFilled) {
+      status('填空未写入，停止提交');
+      return;
+    }
+
+    await submitQuiz(quiz.frame);
+    state.answered.add(key);
+    status('已提交填空答案: ' + answers.filter((a) => a.trim()).join(' | '));
+    await quiz.frame.waitForTimeout(800);
+    await tryNextQuestion(quiz.frame);
+  } catch (e) {
+    status('填空答题异常: ' + (e && e.message));
+    log('填空答题异常堆栈:', (e && e.stack || '').slice(0, 500));
+  } finally {
+    state.solving = false;
+  }
 }
 
 /* ============ 答题主流程 ============ */
@@ -344,7 +516,7 @@ async function openExercise(lesson) {
       const complete = a.querySelector('.status-complete');
       const status = a.querySelector('.status');
       const href = a.getAttribute('href') || '';
-      if (!/\/exercise\/\d+/.test(href) || complete) return false;
+      if (!/\/(?:exercise|blank)\/\d+/.test(href) || complete) return false;
       if (status && /已完成/.test(status.textContent || '') && !/未完成/.test(status.textContent || '')) return false;
       return true;
     });
@@ -552,9 +724,13 @@ async function cycle(page) {
   const over = frames.find((f) => f.downClass);
   if (over && Date.now() >= (state.ignoreDownUntil || 0)) { await exitClass(page, over); return; }
 
-  // 2. 答题页
+  // 2a. 选择题答题页（选项 + 提交按钮）
   const quiz = frames.find((f) => f.counts && f.counts.options >= 2 && f.counts.submit >= 1);
   if (quiz) { await answerQuiz(quiz, page); return; }
+
+  // 2b. 填空题答题页（textarea.blank__input + 提交按钮）
+  const blankQuiz = frames.find((f) => f.counts && f.counts.blanks >= 1 && f.counts.submit >= 1);
+  if (blankQuiz) { await answerBlank(blankQuiz, page); return; }
 
   // 3. 课堂时间线（有习题卡）
   const lesson = frames.find((f) => f.counts && f.counts.papers >= 1);

@@ -49,7 +49,7 @@ if errorlevel 1 (
 
 echo.
 echo Started successfully.
-echo Log file : run.log
+echo Logs are in .\log\ folder (one file per start).
 echo Stop with: stop-hidden.bat
 echo.
 ping -n 5 127.0.0.1 >nul
